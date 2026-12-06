@@ -17,7 +17,11 @@ import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.sql.*;
 import java.util.*;
-
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.web.util.HtmlUtils;
+import java.nio.file.Path;
+import java.security.NoSuchAlgorithmException;
 /**
  * Intentionally Vulnerable REST Controller
  * DO NOT USE IN PRODUCTION - FOR SECURITY TESTING ONLY
@@ -28,7 +32,8 @@ public class VulnerableController {
 
     // In-memory user store (simulating database)
     private static final List<Map<String, Object>> users = new ArrayList<>();
-
+    private static final Logger logger = LoggerFactory.getLogger(VulnerableController.class);
+    private static final Set<String> ALLOWED_COMMANDS = Set.of("whoami", "date", "uptime");
     static {
         Map<String, Object> admin = new HashMap<>();
         admin.put("id", 1);
@@ -86,8 +91,7 @@ public class VulnerableController {
 
         // Vulnerable: Direct string concatenation simulating SQL injection
         String query = "SELECT * FROM users WHERE username = '" + username + "' AND password = '" + password + "'";
-        System.out.println("Query: " + query);  // This would be vulnerable in real SQL
-
+        logger.info("Login attempt for user: {}", username);
         Map<String, Object> response = new HashMap<>();
         for (Map<String, Object> user : users) {
             if (user.get("username").equals(username)) {
@@ -106,37 +110,48 @@ public class VulnerableController {
     }
 
     // VULNERABILITY: Command Injection (CWE-78)
-    @GetMapping("/exec")
-    public Map<String, Object> executeCommand(@RequestParam String cmd) {
-        Map<String, Object> response = new HashMap<>();
-        try {
-            // Vulnerable: User input directly in shell command
-            Process process = Runtime.getRuntime().exec(cmd);
-            BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
+ @GetMapping("/exec")
+public Map<String, Object> executeCommand(@RequestParam String cmd) {
+    Map<String, Object> response = new HashMap<>();
+    if (cmd == null || !ALLOWED_COMMANDS.contains(cmd)) {
+        response.put("error", "Command not allowed");
+        return response;
+    }
+    try {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        Process process = pb.start();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
             StringBuilder output = new StringBuilder();
             String line;
             while ((line = reader.readLine()) != null) {
                 output.append(line).append("\n");
             }
             process.waitFor();
-
             response.put("success", true);
             response.put("output", output.toString());
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
         }
-        return response;
+    } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        response.put("error", "Command execution interrupted");
+    } catch (IOException e) {
+        response.put("error", e.getMessage());
     }
+    return response;
+}
 
     // VULNERABILITY: Path Traversal (CWE-22)
     @GetMapping("/files")
     public Map<String, Object> getFile(@RequestParam String filename) {
         Map<String, Object> response = new HashMap<>();
         try {
-            // Vulnerable: No sanitization of file path
-            String filePath = System.getProperty("user.dir") + "/uploads/" + filename;
-            String content = new String(Files.readAllBytes(Paths.get(filePath)));
-            response.put("content", content);
+          Path baseDir = Paths.get(System.getProperty("user.dir"), "uploads").toAbsolutePath().normalize();
+        Path targetPath = baseDir.resolve(filename).normalize();
+        if (!targetPath.startsWith(baseDir)) {
+        response.put("error", "Invalid file path");
+       return response;
+       }
+String content = Files.readString(targetPath);
+response.put("content", content);  
         } catch (IOException e) {
             response.put("error", "File not found");
         }
@@ -149,13 +164,18 @@ public class VulnerableController {
                                           @RequestParam("filename") String filename) {
         Map<String, Object> response = new HashMap<>();
         try {
-            // Vulnerable: No file type validation, no size limits
-            String uploadPath = System.getProperty("user.dir") + "/uploads/" + filename;
-            Files.write(Paths.get(uploadPath), fileContent.getBytes());
+            String safeFilename = Paths.get(filename).getFileName().toString();
+            Path baseDir = Paths.get(System.getProperty("user.dir"), "uploads").toAbsolutePath().normalize();
+            Path targetPath = baseDir.resolve(safeFilename).normalize();
+            if (!targetPath.startsWith(baseDir)) {
+            response.put("error", "Invalid upload path");
+            return response;
+            }
+        Files.write(targetPath, fileContent.getBytes());
 
-            response.put("success", true);
-            response.put("filename", filename);
-            response.put("path", uploadPath);
+        response.put("success", true);
+        response.put("filename", safeFilename);
+        response.put("path", targetPath.toString());
         } catch (IOException e) {
             response.put("error", e.getMessage());
         }
@@ -165,8 +185,8 @@ public class VulnerableController {
     // VULNERABILITY: Cross-Site Scripting (XSS) (CWE-79)
     @GetMapping("/search")
     public String search(@RequestParam String query) {
-        // Vulnerable: Reflects user input without sanitization
-        return "<h1>Search Results for: " + query + "</h1>";
+       String safeQuery = HtmlUtils.htmlEscape(query != null ? query : "");
+       return "<h1>Search Results for: " + safeQuery + "</h1>";
     }
 
     // VULNERABILITY: Server-Side Request Forgery (SSRF) (CWE-918)
@@ -215,19 +235,13 @@ public class VulnerableController {
     @PostMapping("/deserialize")
     public Map<String, Object> deserialize(@RequestBody byte[] data) {
         Map<String, Object> response = new HashMap<>();
-        try {
-            // Vulnerable: Deserializing untrusted data
-            ByteArrayInputStream bis = new ByteArrayInputStream(data);
-            ObjectInputStream ois = new ObjectInputStream(bis);
-            Object obj = ois.readObject();
-            ois.close();
-
-            response.put("result", obj.toString());
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
+    try {
+        ObjectMapper mapper = new ObjectMapper();
+        Map<?, ?> obj = mapper.readValue(data, Map.class);
+        response.put("result", obj.toString());
+        }catch (IOException e) {
+        response.put("error", e.getMessage());
         }
-        return response;
-    }
 
     // VULNERABILITY: Missing Authentication (CWE-862)
     @DeleteMapping("/admin/users/{userId}")
@@ -327,21 +341,24 @@ public class VulnerableController {
     public Map<String, Object> getToken() {
         // Vulnerable: Random is not cryptographically secure
         Random random = new Random();
-        String token = "";
-        for (int i = 0; i < 16; i++) {
-            token += (char) ('a' + random.nextInt(26));
-        }
+        StringBuilder token = new StringBuilder();
+    for (int i = 0; i < 16; i++) {
+    token.append((char) ('a' + random.nextInt(26)));
+    }
 
-        Map<String, Object> response = new HashMap<>();
-        response.put("token", token);
+    Map<String, Object> response = new HashMap<>();
+    response.put("token", token.toString());
         return response;
     }
 
     // VULNERABILITY: Open Redirect (CWE-601)
     @GetMapping("/redirect")
     public void redirect(@RequestParam String url, HttpServletResponse response) throws IOException {
-        // Vulnerable: No validation of redirect URL
-        response.sendRedirect(url);
+        if (url == null || !url.startsWith("/") || url.startsWith("//")) {
+        response.sendError(HttpServletResponse.SC_BAD_REQUEST, "Invalid redirect URL");
+    return;
+    }
+    response.sendRedirect(url);
     }
 
     // VULNERABILITY: Information Disclosure through Error Messages (CWE-209)
@@ -349,11 +366,10 @@ public class VulnerableController {
     public Map<String, Object> errorTest() {
         Map<String, Object> response = new HashMap<>();
         try {
-            throw new Exception("Database connection failed: jdbc:mysql://admin:password@localhost:3306/mydb");
-        } catch (Exception e) {
-            // Vulnerable: Exposes sensitive information in error message
-            response.put("error", e.getMessage());
-            response.put("stackTrace", Arrays.toString(e.getStackTrace()));
+            throw new IllegalStateException("Service temporarily unavailable");
+        } catch (IllegalStateException e) {
+            logger.error("Error occurred during errorTest", e);
+            response.put("error", "An internal error occurred");
         }
         return response;
     }
@@ -364,19 +380,18 @@ public class VulnerableController {
         Map<String, Object> response = new HashMap<>();
         try {
             String password = request.get("password");
-            // Vulnerable: Using weak hash algorithm (MD5)
-            MessageDigest md = MessageDigest.getInstance("MD5");
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
             byte[] hash = md.digest(password.getBytes());
             StringBuilder hexString = new StringBuilder();
             for (byte b : hash) {
-                hexString.append(String.format("%02x", b));
+            hexString.append(String.format("%02x", b));
             }
 
             response.put("hash", hexString.toString());
-            response.put("algorithm", "MD5");
-        } catch (Exception e) {
-            response.put("error", e.getMessage());
-        }
+            response.put("algorithm", "SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+    response.put("error", e.getMessage());
+}
         return response;
     }
 
